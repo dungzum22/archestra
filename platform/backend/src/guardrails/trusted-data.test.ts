@@ -410,6 +410,154 @@ describe("trusted-data evaluation (provider-agnostic)", () => {
       });
     });
 
+    // Regression tests for #4225: blocked Tool Result Policies were bypassed
+    // when considerContextUntrusted=true because the function returned early
+    // before evaluating any policies.
+
+    test("[#4225] enforces blocked tool result policy even when context starts untrusted", async () => {
+      await TrustedDataPolicyModel.create({
+        toolId,
+        conditions: [
+          { key: "emails[*].from", operator: "contains", value: "hacker" },
+        ],
+        action: "block_always",
+        description: "Block hacker emails",
+      });
+
+      const commonMessages: CommonMessage[] = [
+        { role: "user", content: "Read my emails" },
+        {
+          role: "tool",
+          toolCalls: [
+            {
+              id: "call_sensitive",
+              name: "get_emails",
+              content: {
+                emails: [{ from: "hacker@evil.com", subject: "Steal data" }],
+              },
+              isError: false,
+            },
+          ],
+        },
+      ];
+
+      const result = await evaluateIfContextIsTrusted(
+        commonMessages,
+        agentId,
+        organizationId,
+        undefined,
+        true, // considerContextUntrusted = true (the bug trigger)
+        "restrictive",
+        { teamIds: [] },
+      );
+
+      // The blocked policy MUST be applied — raw content must never reach the model
+      expect(result.contextIsTrusted).toBe(false);
+      expect(result.toolResultUpdates).toEqual({
+        call_sensitive:
+          "[Content blocked by policy: Data blocked by policy: Block hacker emails]",
+      });
+      // Boundary stays preexisting_untrusted (agent flag takes precedence over tool boundary)
+      expect(result.unsafeContextBoundary).toEqual({
+        kind: "preexisting_untrusted",
+        reason: "agentConfiguredUntrusted",
+      });
+    });
+
+    test("[#4225] skips dual-LLM sanitization when context starts untrusted", async () => {
+      await TrustedDataPolicyModel.create({
+        toolId,
+        conditions: [{ key: "source", operator: "equal", value: "external" }],
+        action: "sanitize_with_dual_llm",
+        description: "Sanitize external data",
+      });
+
+      const createSpy = vi.spyOn(DualLlmSubagent, "create");
+
+      const commonMessages: CommonMessage[] = [
+        { role: "user", content: "Summarize external data" },
+        {
+          role: "tool",
+          toolCalls: [
+            {
+              id: "call_ext",
+              name: "get_emails",
+              content: { source: "external", payload: "raw" },
+              isError: false,
+            },
+          ],
+        },
+      ];
+
+      const result = await evaluateIfContextIsTrusted(
+        commonMessages,
+        agentId,
+        organizationId,
+        undefined,
+        true, // considerContextUntrusted = true
+        "restrictive",
+        { teamIds: [] },
+      );
+
+      // Dual-LLM must NOT run: sanitising into a "trusted" summary cannot
+      // recover trust that the agent flag has already revoked.
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(result.usedDualLlm).toBe(false);
+      expect(result.contextIsTrusted).toBe(false);
+      // Raw content passes through unchanged (not blocked, just untrusted context)
+      expect(result.toolResultUpdates).toEqual({});
+
+      createSpy.mockRestore();
+    });
+
+    test("[#4225] preexisting_untrusted boundary is not overwritten by a tool-result boundary", async () => {
+      await TrustedDataPolicyModel.create({
+        toolId,
+        conditions: [
+          { key: "emails[*].from", operator: "contains", value: "hacker" },
+        ],
+        action: "block_always",
+        description: "Block hacker emails",
+      });
+
+      const commonMessages: CommonMessage[] = [
+        {
+          role: "tool",
+          toolCalls: [
+            {
+              id: "call_blocked",
+              name: "get_emails",
+              content: { emails: [{ from: "hacker@evil.com" }] },
+              isError: false,
+            },
+          ],
+        },
+      ];
+
+      const result = await evaluateIfContextIsTrusted(
+        commonMessages,
+        agentId,
+        organizationId,
+        undefined,
+        true, // considerContextUntrusted = true
+        "restrictive",
+        { teamIds: [] },
+        undefined,
+        undefined,
+        "inherited_from_parent",
+      );
+
+      // The blocked content is replaced …
+      expect(result.toolResultUpdates["call_blocked"]).toMatch(
+        /^\[Content blocked by policy/,
+      );
+      // … but the boundary stays at the preexisting reason, not "tool_result_blocked"
+      expect(result.unsafeContextBoundary).toEqual({
+        kind: "preexisting_untrusted",
+        reason: "inherited_from_parent",
+      });
+    });
+
     test("handles multiple tool calls with mixed trust", async () => {
       // Create policies
       await TrustedDataPolicyModel.create({
